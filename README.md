@@ -12,7 +12,12 @@ Prototype and production-oriented layout for semantic retrieval over Portuguese 
 - `notebooks/` — experiments (start with `01_embedding_smoke_test.ipynb`)
 - `config/` — `settings.py`, `logging.yaml`, `.env.example`
 - `tests/` — `pytest`
-- `docs/` — architecture notes and roadmap
+- `docs/` — architecture notes, roadmap, and optional **[Dify](https://dify.ai)** setup (`docs/dify_setup.md`)
+- `deployments/` — Docker stubs and **`dify_workflow.yml`** (export from [Dify Studio](https://dify.ai); not app source code)
+
+## Dify (optional web / workflow UI)
+
+[Dify](https://dify.ai) runs **outside** this repo. Import or rebuild your workflow there, export it, and store the artifact in **`deployments/dify_workflow.yml`**. Full notes: **`docs/dify_setup.md`** (including **Run Dify locally** with Docker Compose). Official self-host guide: [Deploy Dify with Docker Compose](https://docs.dify.ai/getting-started/install-self-hosted/docker-compose).
 
 ## Setup
 

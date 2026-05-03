@@ -1,1 +1,15 @@
-# Placeholder: export Dify workflow YAML here when used.
+# =============================================================================
+# Dify workflow artifact (replace with an export from Dify Studio)
+# =============================================================================
+# Dify runs outside this repo (cloud or self-hosted). Build the visual pipeline in
+# the Dify dashboard, then export the workflow and paste or save the result here.
+# File format depends on your Dify version (YAML/JSON DSL); overwrite this file.
+#
+# Setup: see docs/dify_setup.md
+# Web app: https://dify.ai
+# Docs: https://docs.dify.ai
+# =============================================================================
+
+_meta:
+  status: placeholder
+  note: Remove this block when you commit a real Dify export; it is only a pointer for developers.
