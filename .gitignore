@@ -1,0 +1,23 @@
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+repomix-output.xml
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.DS_Store
+.env
+*.log
+
+# Large / reproducible artifacts
+data/indexes/chroma_db/
+data/indexes/e5_index/
+data/indexes/lightrag_index/
+*.npy
+wandb/
+
+# Models (if downloaded into repo)
+models/

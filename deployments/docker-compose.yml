@@ -1,0 +1,3 @@
+# Extend with TensorZero sidecar, vector DB, or API service when you deploy.
+version: "3.9"
+services: {}

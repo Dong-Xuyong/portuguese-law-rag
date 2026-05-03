@@ -1,0 +1,29 @@
+# Core RAG / embeddings
+torch
+sentence-transformers
+chromadb
+pandas
+numpy
+tqdm
+rank-bm25
+
+# Notebooks
+ipykernel>=6.29.0
+jupyter
+
+# Configuration
+pydantic>=2
+pydantic-settings>=2
+
+# Tests
+pytest>=8
+
+# Optional API (uncomment when serving)
+# fastapi
+# uvicorn[standard]
+
+# Roadmap (install when integrating)
+# langgraph
+# mem0ai
+# lightrag-hku
+# google-adk

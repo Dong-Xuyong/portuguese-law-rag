@@ -1,0 +1,2 @@
+# Developer / notebook environment
+-r requirements.txt

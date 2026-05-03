@@ -1,0 +1,4 @@
+# TensorZero gateway config (sidecar deployment). Replace with your routing rules.
+# See https://tensorzero.com/docs
+
+version: "0"
