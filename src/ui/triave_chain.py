@@ -1,7 +1,9 @@
 """
 TRIAVE legal decision drafting pipeline.
 
-Extracted from notebooks/08_triave_single_case_chain_pdf.ipynb.
+Aligned with ``notebooks/08_triave_single_case_chain_pdf.ipynb`` (PDF export,
+provenance JSON, LangChain step order). Used by ``python -m src.ui.chat_gradio``
+and ``scripts/run_triave_case.py``.
 
 Public entry points::
 
@@ -16,6 +18,7 @@ Ollama (via ChatOllama) for generation, fpdf2 for PDF export.
 from __future__ import annotations
 
 import html
+import json
 import os
 import re
 import subprocess
@@ -67,6 +70,58 @@ def _clean_for_pdf(text: str) -> str:
     for ch, rep in replacements.items():
         text = text.replace(ch, rep)
     return text
+
+
+def _split_long_pdf_line(s: str, limit: int = 8000) -> list[str]:
+    """Avoid huge single-line ``multi_cell`` stalls; prefer breaking at spaces."""
+    if len(s) <= limit:
+        return [s]
+    chunks: list[str] = []
+    start = 0
+    n = len(s)
+    while start < n:
+        end = min(start + limit, n)
+        if end < n:
+            cut = s.rfind(" ", start + limit // 2, end)
+            if cut <= start:
+                cut = end
+            end = cut
+        chunks.append(s[start:end].rstrip())
+        start = end
+        while start < n and s[start] == " ":
+            start += 1
+    return [c for c in chunks if c]
+
+
+def _register_unicode_pdf_font(pdf: Any) -> str:
+    """Return a font family with broad Unicode coverage (e.g. Euro); else core Helvetica."""
+    family = "TriPdfUni"
+    candidates: list[tuple[Path, Path | None]] = []
+    windir = os.environ.get("WINDIR", "")
+    if windir:
+        fd = Path(windir) / "Fonts"
+        candidates.append((fd / "arial.ttf", fd / "arialbd.ttf"))
+        candidates.append((fd / "calibri.ttf", fd / "calibrib.ttf"))
+    candidates.append(
+        (
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+        )
+    )
+    candidates.append(
+        (Path("/Library/Fonts/Arial.ttf"), Path("/Library/Fonts/Arial Bold.ttf"))
+    )
+    for regular, bold in candidates:
+        if not regular.is_file():
+            continue
+        bold_use = bold if (bold is not None and bold.is_file()) else regular
+        try:
+            pdf.add_font(family, fname=str(regular))
+            pdf.add_font(family, "B", fname=str(bold_use))
+            return family
+        except Exception:
+            continue
+    return "helvetica"
 
 
 def _ensure_pkg(pkg_name: str, pip_spec: str) -> None:
@@ -332,8 +387,36 @@ _Notifique-se as partes com cópia da decisão, depositando-se original da mesma
 """.strip()
 
 
-def _write_markdown_and_pdf(final_markdown: str) -> tuple[str, str]:
+def _write_triave_provenance(
+    output_dir: Path,
+    base_name: str,
+    *,
+    ollama_base: str,
+    ollama_model: str,
+    retrieval_mode: str,
+    retriever: Any,
+    n_hits: int,
+    chain_steps: list[str],
+) -> str:
+    payload = {
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "ollama_base_url": ollama_base,
+        "ollama_chat_model": ollama_model,
+        "retrieval_mode": retrieval_mode,
+        "retriever_db_path": str(getattr(retriever, "_db_path", "unknown")),
+        "hits": n_hits,
+        "chain_steps": chain_steps,
+        "module": "src.ui.triave_chain",
+        "reference_notebook": "notebooks/08_triave_single_case_chain_pdf.ipynb",
+    }
+    prov_path = output_dir / f"{base_name}_provenance.json"
+    prov_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return str(prov_path)
+
+
+def _write_markdown_and_pdf(final_markdown: str) -> tuple[str, str, str]:
     from fpdf import FPDF  # type: ignore[import]
+    from fpdf.enums import XPos, YPos  # type: ignore[import]
 
     output_dir = ROOT / "outputs" / "decisions"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -348,7 +431,9 @@ def _write_markdown_and_pdf(final_markdown: str) -> tuple[str, str]:
     pdf = FPDF()
     pdf.set_auto_page_break(auto=True, margin=12)
     pdf.add_page()
-    pdf.set_font("Helvetica", size=11)
+    pdf_font = _register_unicode_pdf_font(pdf)
+    pdf.set_font(pdf_font, size=11)
+    mc_kw: dict[str, Any] = {"wrapmode": "WORD", "new_x": XPos.LMARGIN, "new_y": YPos.NEXT}
 
     for raw_line in final_markdown.splitlines():
         line = _clean_for_pdf(raw_line.rstrip())
@@ -356,22 +441,26 @@ def _write_markdown_and_pdf(final_markdown: str) -> tuple[str, str]:
             pdf.ln(4)
             continue
         if line.startswith("# "):
-            pdf.set_font("Helvetica", "B", 15)
-            pdf.multi_cell(0, 8, line[2:], wrapmode="CHAR")
-            pdf.set_font("Helvetica", size=11)
+            pdf.set_font(pdf_font, "B", 15)
+            for part in _split_long_pdf_line(line[2:]):
+                pdf.multi_cell(0, 8, part, **mc_kw)
+            pdf.set_font(pdf_font, size=11)
         elif line.startswith("## "):
-            pdf.set_font("Helvetica", "B", 13)
-            pdf.multi_cell(0, 7, line[3:], wrapmode="CHAR")
-            pdf.set_font("Helvetica", size=11)
+            pdf.set_font(pdf_font, "B", 13)
+            for part in _split_long_pdf_line(line[3:]):
+                pdf.multi_cell(0, 7, part, **mc_kw)
+            pdf.set_font(pdf_font, size=11)
         elif line.startswith("### "):
-            pdf.set_font("Helvetica", "B", 12)
-            pdf.multi_cell(0, 6, line[4:], wrapmode="CHAR")
-            pdf.set_font("Helvetica", size=11)
+            pdf.set_font(pdf_font, "B", 12)
+            for part in _split_long_pdf_line(line[4:]):
+                pdf.multi_cell(0, 6, part, **mc_kw)
+            pdf.set_font(pdf_font, size=11)
         else:
-            pdf.multi_cell(0, 6, line, wrapmode="CHAR")
+            for part in _split_long_pdf_line(line):
+                pdf.multi_cell(0, 6, part, **mc_kw)
 
     pdf.output(str(pdf_path))
-    return str(pdf_path), str(md_path)
+    return str(pdf_path), str(md_path), base_name
 
 
 # ---------------------------------------------------------------------------
@@ -548,15 +637,29 @@ def triave_progress(
     )
 
     t_ex0 = time.perf_counter()
-    pdf_path, md_path = _write_markdown_and_pdf(final_markdown)
+    pdf_path, md_path, base_name = _write_markdown_and_pdf(final_markdown)
     t_ex = time.perf_counter() - t_ex0
     completed.append(("Exportação (Markdown + PDF)", t_ex))
+
+    out_dir = ROOT / "outputs" / "decisions"
+    chain_step_keys = [k for _, k, _ in chains_in_order]
+    prov_path = _write_triave_provenance(
+        out_dir,
+        base_name,
+        ollama_base=ollama_base,
+        ollama_model=ollama_model,
+        retrieval_mode=retrieval_mode,
+        retriever=retriever,
+        n_hits=len(hits),
+        chain_steps=chain_step_keys,
+    )
 
     status = (
         f"Concluído — {len(hits)} excertos recuperados ({retrieval_mode}), "
         f"modelo: {ollama_model}\n"
         f"PDF: {pdf_path}\n"
-        f"MD:  {md_path}"
+        f"MD:  {md_path}\n"
+        f"Provenance: {prov_path}"
     )
     yield (
         status,
