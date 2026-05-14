@@ -14,6 +14,7 @@ repomix-output.xml
 
 # Large / reproducible artifacts
 data/indexes/chroma_db/
+data/indexes/chroma_caccl_children/
 data/indexes/e5_index/
 data/indexes/lightrag_index/
 *.npy

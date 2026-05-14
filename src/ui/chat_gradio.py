@@ -2,8 +2,8 @@
 Gradio app with a collapsible left **Sidebar** (Gradio ``Sidebar``) and vertical navigation:
 
 1. **Assistente de Direito** — chat over ``LawRetriever`` (Serafim + Chroma by default,
-   optional BM25 hybrid); a **resposta do modelo** aparece primeiro (streaming palavra a palavra);
-   as **passagens** ficam em blocos recolhíveis com metadados.
+   optional BM25 hybrid); resposta Ollama em **streaming** (palavra a palavra quando o troço
+   da API for longo); **Pensamento** em ``<details>`` quando o modelo expuser raciocínio.
 2. **TRIAVE** — caso, metadados, modelo e botão **Gerar Rascunho**.
 3. **Rascunho de Decisão** — pré-visualização sequencial, tempos, estado e descargas
    (PDF / Markdown). Ao gerar com texto válido, a vista muda automaticamente para aqui.
@@ -14,7 +14,7 @@ Run from repo root::
 
 Environment:
 
-- ``OLLAMA_BASE_URL`` — Ollama server (e.g. ``http://127.0.0.1:11434``).
+- ``OLLAMA_BASE_URL`` — optional; overrides the default ``http://127.0.0.1:11434`` used to reach Ollama.
 - ``OLLAMA_CHAT_MODEL`` — default Ollama model for chat and TRIAVE (defaults to ``gemma3:1b``).
 - ``CHAT_UI_PORT`` — Gradio port (default ``7860``).
 - ``LAW_CHAT_STREAM_PAUSE_SEC`` — optional delay between streamed words in the law chat (default ``0.012``; set ``0`` to disable).
@@ -22,6 +22,7 @@ Environment:
 from __future__ import annotations
 
 import html
+import json
 import os
 import re
 import time
@@ -40,6 +41,8 @@ OLLAMA_CHAT_CHOICES: tuple[str, ...] = (
     "gemma3:1b",
 )
 _DEFAULT_CHAT_MODEL = "gemma3:1b"
+# Used when ``OLLAMA_BASE_URL`` is unset (typical local Ollama install).
+_DEFAULT_OLLAMA_BASE = "http://127.0.0.1:11434"
 _FILTER_ANY = "(qualquer)"
 
 # Pause between streamed word chunks in the law assistant (0 = no delay).
@@ -115,18 +118,62 @@ def _hits_markdown_collapsible(hits: list[dict[str, Any]], preview_chars: int = 
     return "".join(parts).rstrip() + "\n"
 
 
-def _ollama_answer(question: str, context: str, model_from_ui: str) -> str | None:
-    base = (os.environ.get("OLLAMA_BASE_URL") or "").strip().rstrip("/")
-    if not base:
-        return None
+def _effective_ollama_base_url() -> str:
+    """``OLLAMA_BASE_URL`` if set, else local Ollama default."""
+    u = (os.environ.get("OLLAMA_BASE_URL") or "").strip().rstrip("/")
+    if not u:
+        u = _DEFAULT_OLLAMA_BASE.rstrip("/")
+    if "://" not in u:
+        u = "http://" + u.lstrip("/")
+    return u.rstrip("/")
+
+
+def _format_model_sections(thinking: str, content: str) -> str:
+    """Markdown + HTML for optional model thinking and main reply."""
+    parts: list[str] = []
+    t = (thinking or "").strip()
+    if t:
+        esc = html.escape(thinking, quote=True)
+        parts.append(
+            "## Pensamento (modelo)\n\n"
+            '<details open>\n<summary>Raciocínio interno</summary>\n\n'
+            f"<pre>{esc}</pre>\n\n</details>\n\n"
+        )
+    parts.append("## Resposta (modelo)\n\n")
+    parts.append(content or "")
+    return "".join(parts)
+
+
+def _iter_word_cumulative(before: str, addition: str) -> Iterator[str]:
+    """Yields ``before +`` each successive word (``\\S+``) and trailing whitespace from ``addition``."""
+    tokens = re.findall(r"\S+\s*", addition, flags=re.UNICODE)
+    if not tokens:
+        yield before
+        return
+    acc = before
+    for tok in tokens:
+        acc += tok
+        yield acc
+
+
+def _iter_ollama_chat_deltas(
+    question: str,
+    context: str,
+    model_from_ui: str,
+) -> Iterator[tuple[str, str]]:
+    """Yields ``(thinking_delta, content_delta)`` for each streamed JSON line from Ollama ``/api/chat``."""
+    base = _effective_ollama_base_url()
     model = (model_from_ui or "").strip() or (
         os.environ.get("OLLAMA_CHAT_MODEL", _DEFAULT_CHAT_MODEL).strip() or _DEFAULT_CHAT_MODEL
     )
     if model.lower().startswith("bge-m3"):
-        return (
+        yield (
+            "",
             "_O modelo `bge-m3` serve para _embeddings_, não para conversação via "
-            "`/api/chat`. Escolha outro modelo na lista para gerar uma resposta._"
+            "`/api/chat`. Escolha outro modelo na lista para gerar uma resposta._",
         )
+        return
+
     payload: dict[str, Any] = {
         "model": model,
         "messages": [
@@ -142,41 +189,114 @@ def _ollama_answer(question: str, context: str, model_from_ui: str) -> str | Non
                 "content": f"Context:\n{context}\n\nQuestion:\n{question}",
             },
         ],
-        "stream": False,
+        "stream": True,
     }
     try:
-        with httpx.Client(timeout=120.0) as client:
-            r = client.post(f"{base}/api/chat", json=payload)
-            r.raise_for_status()
-            data = r.json()
-        msg = data.get("message") or {}
-        content = (msg.get("content") or "").strip()
-        return content or None
+        with httpx.Client(timeout=300.0) as client:
+            with client.stream("POST", f"{base}/api/chat", json=payload) as resp:
+                resp.raise_for_status()
+                any_chunk = False
+                for raw in resp.iter_lines():
+                    if raw is None:
+                        continue
+                    line_str = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+                    line_str = (line_str or "").strip()
+                    if not line_str:
+                        continue
+                    try:
+                        data = json.loads(line_str)
+                    except json.JSONDecodeError:
+                        continue
+                    msg = data.get("message") or {}
+                    d_think = msg.get("thinking") or msg.get("thought") or ""
+                    if d_think is None:
+                        d_think = ""
+                    elif not isinstance(d_think, str):
+                        d_think = str(d_think)
+                    d_content = msg.get("content") or ""
+                    if d_content is None:
+                        d_content = ""
+                    elif not isinstance(d_content, str):
+                        d_content = str(d_content)
+                    if d_think or d_content:
+                        any_chunk = True
+                        yield d_think, d_content
+                    if data.get("done"):
+                        break
+                if not any_chunk:
+                    yield (
+                        "",
+                        "_O stream Ollama terminou sem conteúdo. Confirme `ollama serve` e o nome do modelo._",
+                    )
     except Exception as e:
-        return f"_(Ollama error: {e})_"
+        yield "", f"_(Erro Ollama: `{e}`)_"
 
 
-def _stream_answer_then_passages(
-    answer: str,
-    passages_md: str,
-    timing_line: str,
+def _iter_assistant_markdown_stream(
+    question: str,
+    context: str,
+    model_from_ui: str,
 ) -> Iterator[str]:
-    """Stream the model answer first, then append collapsible passages + timing (last chunk only)."""
-    head = "## Resposta (modelo)\n\n"
-    tail_block = f"\n\n{passages_md.rstrip()}{timing_line}"
-    tokens = re.findall(r"\S+\s*", answer or "", flags=re.UNICODE)
-    acc = head
-    if not tokens:
-        yield acc + tail_block
-        return
-    yield acc
-    n = len(tokens)
-    for i in range(n):
-        acc += tokens[i]
-        piece = acc + (tail_block if i == n - 1 else "")
-        if _LAW_CHAT_STREAM_PAUSE_SEC > 0:
-            time.sleep(_LAW_CHAT_STREAM_PAUSE_SEC)
-        yield piece
+    """Full assistant markdown per visible step: thinking stream + answer (API + word-smoothed)."""
+    think_acc = ""
+    content_acc = ""
+    last_md: str | None = None
+
+    def _emit(md: str) -> Iterator[str]:
+        nonlocal last_md
+        if md != last_md:
+            yield md
+            last_md = md
+
+    for d_think, d_content in _iter_ollama_chat_deltas(question, context, model_from_ui):
+        if d_think:
+            if think_acc and d_think.startswith(think_acc):
+                think_acc = d_think
+            else:
+                think_acc += d_think
+            yield from _emit(_format_model_sections(think_acc, content_acc))
+        if d_content:
+            if content_acc and d_content.startswith(content_acc):
+                suffix = d_content[len(content_acc) :]
+                for content_acc in _iter_word_cumulative(content_acc, suffix):
+                    yield from _emit(_format_model_sections(think_acc, content_acc))
+                    if _LAW_CHAT_STREAM_PAUSE_SEC > 0:
+                        time.sleep(_LAW_CHAT_STREAM_PAUSE_SEC)
+            else:
+                for content_acc in _iter_word_cumulative(content_acc, d_content):
+                    yield from _emit(_format_model_sections(think_acc, content_acc))
+                    if _LAW_CHAT_STREAM_PAUSE_SEC > 0:
+                        time.sleep(_LAW_CHAT_STREAM_PAUSE_SEC)
+
+
+def _stream_ollama_live_then_passages(
+    question: str,
+    context: str,
+    model_from_ui: str,
+    passages_md: str,
+    timing_retrieval: float,
+) -> Iterator[str]:
+    """Ollama streaming (thinking + answer), then passages + timing on the last yield."""
+    t_oll0 = time.perf_counter()
+    tail_block = f"\n\n{passages_md.rstrip()}"
+    last: str | None = None
+    for md in _iter_assistant_markdown_stream(question, context, model_from_ui):
+        if md != last:
+            yield md
+            last = md
+    t_oll = time.perf_counter() - t_oll0
+    timing_line = (
+        f"\n\n---\n**Timing:** Retrieval: {_fmt_duration(timing_retrieval)}"
+        f" · Ollama: {_fmt_duration(t_oll)}"
+    )
+    if last is not None:
+        yield last + tail_block + timing_line
+    else:
+        yield (
+            _format_model_sections("", "_Sem resposta do modelo._")
+            + tail_block
+            + timing_line
+        )
 
 
 def respond(
@@ -225,23 +345,9 @@ def respond(
     if len(ctx) > 12000:
         ctx = ctx[:12000] + "\n…"
 
-    t_oll0 = time.perf_counter()
-    ans = _ollama_answer(message, ctx, ollama_model)
-    t_oll = time.perf_counter() - t_oll0
-
-    timing_line = f"\n\n---\n**Timing:** Retrieval: {_fmt_duration(t_ret)}"
-    if (os.environ.get("OLLAMA_BASE_URL") or "").strip():
-        timing_line += f" · Ollama: {_fmt_duration(t_oll)}"
-
-    if ans:
-        yield from _stream_answer_then_passages(ans, passages_md, timing_line)
-        return
-    tail = (
-        f"_(Set `OLLAMA_BASE_URL` for a short grounded answer "
-        f"(e.g. `http://127.0.0.1:11434`). Choose the chat model in **Filtros e modelo Ollama**; "
-        f"the initial selection follows `OLLAMA_CHAT_MODEL` or defaults to `{_DEFAULT_CHAT_MODEL}`.)_"
+    yield from _stream_ollama_live_then_passages(
+        message, ctx, ollama_model, passages_md, t_ret
     )
-    yield from _stream_answer_then_passages(tail, passages_md, timing_line)
 
 
 # DeepSeek-inspired dark shell (Gradio theme + targeted CSS). Tweak without changing retrieval logic.
@@ -469,6 +575,35 @@ _DEEPSEEK_LIKE_CSS = """
 .gradio-container .law-settings-open-btn {
   flex-shrink: 0;
 }
+/* Sidebar footer: push settings control to bottom */
+.gradio-container .app-nav-sidebar .sidebar-content {
+  display: flex;
+  flex-direction: column;
+  min-height: calc(100vh - 2.5rem);
+}
+.gradio-container .law-settings-sidebar-footer {
+  margin-top: auto;
+  padding-top: 0.75rem;
+  width: 100%;
+}
+.gradio-container .law-settings-sidebar-footer > .wrap {
+  justify-content: flex-end;
+  width: 100%;
+}
+/* Law chat settings: compact gear (label is UTF-8 gear for simple a11y) */
+.gradio-container .law-settings-sidebar-icon-btn button {
+  min-width: 44px !important;
+  min-height: 44px !important;
+  width: 44px !important;
+  height: 44px !important;
+  padding: 0 !important;
+  border-radius: 10px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  font-size: 1.2rem !important;
+  line-height: 1 !important;
+}
 /* Collapsible app sidebar + vertical nav */
 .gradio-container .sidebar {
   background: var(--ds-panel) !important;
@@ -637,6 +772,7 @@ def _on_nav_section(choice: str):
         gr.update(visible=is_triave),
         gr.update(visible=is_draft),
         gr.update(visible=False),
+        gr.update(visible=is_chat),
     )
 
 
@@ -685,20 +821,26 @@ def main() -> None:
                 elem_classes=["app-nav-radio"],
                 container=False,
             )
+            with gr.Row(elem_classes=["law-settings-sidebar-footer"]):
+                open_law_settings = gr.Button(
+                    "⚙",
+                    variant="secondary",
+                    size="sm",
+                    elem_classes=["law-settings-open-btn", "law-settings-sidebar-icon-btn"],
+                    elem_id="law-chat-settings-trigger",
+                    scale=0,
+                    min_width=44,
+                )
 
         with gr.Column(scale=1, elem_classes=["app-main-column"]):
             with gr.Column(visible=True, elem_classes=["law-chat-comm"]) as chat_col:
-                with gr.Row():
-                    open_law_settings = gr.Button(
-                        "Filtros e modelo Ollama",
-                        elem_classes=["law-settings-open-btn"],
-                    )
                 with gr.Column(visible=False, elem_classes=["law-settings-scrim"]) as law_settings_layer:
                     with gr.Column(elem_classes=["law-settings-dialog"]):
                         gr.Markdown(
                             "**Filtros e modelo Ollama** — tópico, ano e site filtram metadados "
-                            "(correspondência exata; use **(qualquer)** para não filtrar); "
-                            "**Chunks** limita excertos; o modelo alimenta a resposta curta."
+                            "(correspondência exata; **(qualquer)** = sem filtro); **Chunks** limita excertos. "
+                            f"O servidor Ollama usa `{_DEFAULT_OLLAMA_BASE}` por omissão (`OLLAMA_BASE_URL` "
+                            "substitui se definido). Escolha o **modelo** abaixo."
                         )
                         law_topic = gr.Dropdown(
                             choices=topic_choices,
@@ -725,7 +867,7 @@ def main() -> None:
                         law_ollama = gr.Dropdown(
                             choices=list(OLLAMA_CHAT_CHOICES),
                             value=_model_default,
-                            label="Ollama chat model",
+                            label="Modelo chat (Ollama)",
                             allow_custom_value=True,
                         )
                         law_settings_done = gr.Button("Concluído", variant="primary")
@@ -761,11 +903,11 @@ def main() -> None:
                         law_ollama,
                     ],
                     description=(
-                        "Serafim + Chroma (hybrid when `bm25_sidecar.jsonl` exists). "
-                        "Set `OLLAMA_BASE_URL` for grounded answers; open **Filtros e modelo Ollama** "
-                        "to choose tópico, ano, site and chat model (defaults to "
-                        f"`{_DEFAULT_CHAT_MODEL}` unless `OLLAMA_CHAT_MODEL` is set). "
-                        "Replies stream **word by word** in the answer block first; sources appear below as collapsible passages."
+                        "Serafim + Chroma (híbrido se existir `bm25_sidecar.jsonl`). "
+                        f"Ollama em `{_DEFAULT_OLLAMA_BASE}` por omissão (`OLLAMA_BASE_URL` para outro host). "
+                        "Na barra lateral, prima o ícone de definições (⚙) para tópico, ano, site, chunks e modelo. "
+                        f"Modelo por omissão `{_DEFAULT_CHAT_MODEL}` (`OLLAMA_CHAT_MODEL` no ambiente). "
+                        "Resposta do modelo primeiro (streaming); passagens recolhíveis abaixo."
                     ),
                     fill_height=True,
                 )
@@ -837,7 +979,13 @@ def main() -> None:
             nav.change(
                 _on_nav_section,
                 inputs=[nav],
-                outputs=[chat_col, triave_inputs_col, triave_outputs_col, law_settings_layer],
+                outputs=[
+                    chat_col,
+                    triave_inputs_col,
+                    triave_outputs_col,
+                    law_settings_layer,
+                    open_law_settings,
+                ],
             )
 
             generate_btn.click(

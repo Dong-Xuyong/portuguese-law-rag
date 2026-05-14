@@ -27,6 +27,10 @@ from tqdm import tqdm
 from src.retrieval.embeddings import PASSAGE_PREFIX
 
 
+def _uses_e5_passage_prefix(model: str) -> bool:
+    return model.startswith("intfloat/") and "e5" in model.lower()
+
+
 def pick_text_column(df: pd.DataFrame, explicit: str | None) -> str:
     if explicit:
         if explicit not in df.columns:
@@ -45,7 +49,9 @@ def main() -> None:
     root = _PROJECT_ROOT
     default_db = root / "data" / "indexes" / "chroma_db"
 
-    p = argparse.ArgumentParser(description="Embed CSV into Chroma (multilingual-e5-large)")
+    p = argparse.ArgumentParser(
+        description="Embed CSV into Chroma (default: Serafim PT; use --model for E5 or others)"
+    )
     p.add_argument(
         "--csv",
         type=Path,
@@ -62,7 +68,13 @@ def main() -> None:
     p.add_argument("--collection", default="portuguese_law")
     p.add_argument(
         "--model",
-        default="intfloat/multilingual-e5-large",
+        default="PORTULAN/serafim-335m-portuguese-pt-sentence-encoder",
+    )
+    p.add_argument(
+        "--cache-folder",
+        type=Path,
+        default=None,
+        help="Hugging Face cache (default: <repo>/models/hf)",
     )
     p.add_argument("--batch-embed", type=int, default=32)
     p.add_argument("--batch-chroma", type=int, default=500)
@@ -90,13 +102,18 @@ def main() -> None:
         raise SystemExit(f"No non-empty values in column {col!r}")
 
     raw_texts = [str(x).strip() for x in df[col].tolist()]
-    passages = [PASSAGE_PREFIX + t for t in raw_texts]
+    if _uses_e5_passage_prefix(args.model):
+        passages = [PASSAGE_PREFIX + t for t in raw_texts]
+    else:
+        passages = list(raw_texts)
 
     import torch
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    cache = args.cache_folder or (root / "models" / "hf")
+    cache.mkdir(parents=True, exist_ok=True)
     print(f"Loading {args.model} on {device} …")
-    model = SentenceTransformer(args.model, device=device)
+    model = SentenceTransformer(args.model, device=device, cache_folder=str(cache))
 
     print("Embedding corpus…")
     embeddings = model.encode(
@@ -163,7 +180,7 @@ def main() -> None:
     )
 
     print(f"Stored {collection.count()} documents in {args.db_path}")
-    print(f"BM25 sidecar → {sidecar_path}")
+    print(f"BM25 sidecar -> {sidecar_path}")
 
 
 if __name__ == "__main__":
