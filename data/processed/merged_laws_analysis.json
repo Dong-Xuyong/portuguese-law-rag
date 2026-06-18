@@ -1,0 +1,212 @@
+{
+  "source_csv": "C:\\Users\\Dong\\Desktop\\Projects\\Portugues Law app\\data\\raw\\laws\\merged_laws.csv",
+  "n_rows": 5156,
+  "summary_nonempty_count": 0,
+  "summary_nonempty_pct": 0.0,
+  "text_chars": {
+    "min": 1,
+    "max": 469290,
+    "mean": 16446.6,
+    "p50": 13041,
+    "p90": 31770,
+    "p95": 40427
+  },
+  "tokens_numeric": {
+    "count": 5156,
+    "mean": 5864.28,
+    "min": 1.0,
+    "max": 165478.0
+  },
+  "topics_top": [
+    {
+      "label": "garantias/defeitos",
+      "count": 1658
+    },
+    {
+      "label": "Decisoes Arbitrais",
+      "count": 1162
+    },
+    {
+      "label": "Eletricidade e gas natural",
+      "count": 379
+    },
+    {
+      "label": "Viagens Organizadas",
+      "count": 310
+    },
+    {
+      "label": "Energia",
+      "count": 301
+    },
+    {
+      "label": "Energia Eletrica",
+      "count": 221
+    },
+    {
+      "label": "Comunicacoes",
+      "count": 212
+    },
+    {
+      "label": "Eletricidades e gas naturais",
+      "count": 177
+    },
+    {
+      "label": "Atraso e/ou Cancelamento de Voo",
+      "count": 165
+    },
+    {
+      "label": "Legislacao",
+      "count": 131
+    },
+    {
+      "label": "Outros_Transportes",
+      "count": 117
+    },
+    {
+      "label": "Comunicacoes eletronicas",
+      "count": 67
+    },
+    {
+      "label": "Agua",
+      "count": 65
+    },
+    {
+      "label": "Comunicacoes Eletronicas e Servicos Postais",
+      "count": 48
+    },
+    {
+      "label": "Servicoes postais",
+      "count": 42
+    },
+    {
+      "label": "Agua Saneamento e lixo",
+      "count": 31
+    },
+    {
+      "label": "Agua Saneamento e residuos",
+      "count": 25
+    },
+    {
+      "label": "Servicos financeiros",
+      "count": 21
+    },
+    {
+      "label": "Outros",
+      "count": 11
+    },
+    {
+      "label": "Gas",
+      "count": 7
+    }
+  ],
+  "years_top": [
+    {
+      "label": "2023",
+      "count": 1243
+    },
+    {
+      "label": "2022",
+      "count": 1048
+    },
+    {
+      "label": "2021",
+      "count": 949
+    },
+    {
+      "label": "2020",
+      "count": 736
+    },
+    {
+      "label": "2024",
+      "count": 444
+    },
+    {
+      "label": "2019",
+      "count": 340
+    },
+    {
+      "label": "2016",
+      "count": 222
+    },
+    {
+      "label": "2017",
+      "count": 89
+    },
+    {
+      "label": "2018",
+      "count": 83
+    },
+    {
+      "label": "2013",
+      "count": 1
+    },
+    {
+      "label": "2014",
+      "count": 1
+    }
+  ],
+  "websites_top": [
+    {
+      "label": "CACCL",
+      "count": 1805
+    },
+    {
+      "label": "CICAP",
+      "count": 1168
+    },
+    {
+      "label": "Triave",
+      "count": 1024
+    },
+    {
+      "label": "CNIACC",
+      "count": 891
+    },
+    {
+      "label": "CIAB",
+      "count": 264
+    },
+    {
+      "label": "Documentos fornecidos",
+      "count": 4
+    }
+  ],
+  "folder_roots_top": [
+    {
+      "label": "CACCL",
+      "count": 1805
+    },
+    {
+      "label": "CICAP",
+      "count": 1168
+    },
+    {
+      "label": "Triave",
+      "count": 1024
+    },
+    {
+      "label": "CNIACC",
+      "count": 891
+    },
+    {
+      "label": "CIAB",
+      "count": 264
+    },
+    {
+      "label": "Documentos fornecidos",
+      "count": 4
+    }
+  ],
+  "is_empty_values": [
+    {
+      "label": "False",
+      "count": 3301
+    },
+    {
+      "label": "True",
+      "count": 1855
+    }
+  ],
+  "unique_topics": 22,
+  "unique_years": 11
+}

@@ -1,0 +1,17 @@
+{
+  "timestamp": "2026-05-14T23:09:08",
+  "ollama_base_url": "http://127.0.0.1:11434",
+  "ollama_chat_model": "llama3.1:8b",
+  "retrieval_mode": "hybrid",
+  "retriever_db_path": "C:\\Users\\Dong\\Desktop\\Projects\\Portugues Law app\\data\\indexes\\chroma_db",
+  "hits": 20,
+  "chain_steps": [
+    "relatorio",
+    "letigio",
+    "fundamentacao",
+    "fundamentacao_direito",
+    "decisao",
+    "summario"
+  ],
+  "notebook": "08_triave_single_case_chain_pdf.ipynb"
+}
