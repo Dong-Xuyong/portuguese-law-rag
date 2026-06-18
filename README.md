@@ -108,6 +108,10 @@ Optional environment variables:
 - `OLLAMA_BASE_URL` — e.g. `http://127.0.0.1:11434` to append a short grounded answer via Ollama `POST /api/chat`.
 - `OLLAMA_CHAT_MODEL` — defaults to `gemma3:1b` (must match `ollama list`).
 - `CHAT_UI_PORT` — listen port (default `7860`).
+- `LAW_CHAT_STREAM_PAUSE_SEC` — optional UI delay between **displayed** word chunks in the law assistant after Ollama’s HTTP stream (default `0.012`; `0` disables artificial pacing only).
+- `TRIAVE_ESTADO_MAX_CHARS` — maximum characters shown in the TRIAVE **Estado** thought panel per update (default `12000`).
+- `TRIAVE_PREVIEW_STREAM_MIN_CHARS` — minimum new characters before refreshing the TRIAVE Markdown preview during an LLM step (default `160`).
+- `TRIAVE_PREVIEW_STREAM_MIN_INTERVAL_SEC` — minimum seconds between those preview refreshes (default `0.04`; use `0` with a low char threshold for very chatty updates).
 
 ## Tests
 

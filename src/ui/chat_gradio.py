@@ -18,6 +18,8 @@ Environment:
 - ``OLLAMA_CHAT_MODEL`` — default Ollama model for chat and TRIAVE (defaults to ``gemma3:1b``).
 - ``CHAT_UI_PORT`` — Gradio port (default ``7860``).
 - ``LAW_CHAT_STREAM_PAUSE_SEC`` — optional delay between streamed words in the law chat (default ``0.012``; set ``0`` to disable).
+- ``TRIAVE_ESTADO_MAX_CHARS`` — maximum characters shown in the TRIAVE *Estado* thought panel per tick (default ``12000``).
+- ``TRIAVE_PREVIEW_STREAM_MIN_CHARS`` / ``TRIAVE_PREVIEW_STREAM_MIN_INTERVAL_SEC`` — throttle for live Markdown preview during each TRIAVE LLM step (defaults ``160`` / ``0.04``; lower chars or ``0`` interval for more frequent UI updates).
 """
 from __future__ import annotations
 
@@ -128,6 +130,18 @@ def _effective_ollama_base_url() -> str:
     return u.rstrip("/")
 
 
+def _law_chat_user_block(question: str) -> str:
+    """Markdown: show the user question at the top of the assistant bubble."""
+    q = (question or "").strip().replace("```", "'''")
+    if len(q) > 4000:
+        q = q[:4000] + "\n…"
+    return f"## A sua pergunta\n\n```\n{q}\n```\n\n"
+
+
+def _law_chat_wrap(question: str, body: str) -> str:
+    return _law_chat_user_block(question) + body
+
+
 def _format_model_sections(thinking: str, content: str) -> str:
     """Markdown + HTML for optional model thinking and main reply."""
     parts: list[str] = []
@@ -142,6 +156,28 @@ def _format_model_sections(thinking: str, content: str) -> str:
     parts.append("## Resposta (modelo)\n\n")
     parts.append(content or "")
     return "".join(parts)
+
+
+_RE_LAW_RSP = re.compile(r"^\s*#{1,3}\s*Resposta\s*$", re.MULTILINE | re.IGNORECASE)
+_RE_LAW_RAC = re.compile(r"^\s*#{1,3}\s*Racioc[ií]nio\s*$", re.MULTILINE | re.IGNORECASE)
+
+
+def _try_split_law_cot_content(text: str) -> tuple[bool, str, str]:
+    """If ``### Resposta`` is present, return ``(True, raciocínio, resposta)``; else ``(False, "", original)``."""
+    if not (text or "").strip():
+        return False, "", ""
+    t = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    m_rsp = _RE_LAW_RSP.search(t)
+    if not m_rsp:
+        return False, "", t
+    answer = t[m_rsp.end() :].lstrip("\n").strip()
+    head = t[: m_rsp.start()]
+    m_rac = _RE_LAW_RAC.search(head)
+    if m_rac is not None:
+        rac = head[m_rac.end() :].strip()
+    else:
+        rac = head.strip()
+    return True, rac, answer
 
 
 def _iter_word_cumulative(before: str, addition: str) -> Iterator[str]:
@@ -181,7 +217,11 @@ def _iter_ollama_chat_deltas(
                 "role": "system",
                 "content": (
                     "Respond in European Portuguese. Use only the provided context. "
-                    "If the context does not answer the question, say briefly that you cannot infer it from the excerpts."
+                    "If the context does not answer the question, say briefly that you cannot infer it from the excerpts. "
+                    "Unless the chat API exposes a separate native reasoning field, structure your reply with two "
+                    "markdown headings on their own lines: first ``### Raciocínio`` (brief step-by-step reasoning from "
+                    "the excerpts only), then ``### Resposta`` (the concise final answer). "
+                    "Do not add other top-level headings before ``### Raciocínio``."
                 ),
             },
             {
@@ -268,6 +308,11 @@ def _iter_assistant_markdown_stream(
                     if _LAW_CHAT_STREAM_PAUSE_SEC > 0:
                         time.sleep(_LAW_CHAT_STREAM_PAUSE_SEC)
 
+    if not (think_acc or "").strip():
+        split, rac, ans = _try_split_law_cot_content(content_acc)
+        if split:
+            yield from _emit(_format_model_sections(rac, ans))
+
 
 def _stream_ollama_live_then_passages(
     question: str,
@@ -275,14 +320,21 @@ def _stream_ollama_live_then_passages(
     model_from_ui: str,
     passages_md: str,
     timing_retrieval: float,
+    *,
+    chat_prefix: str,
 ) -> Iterator[str]:
-    """Ollama streaming (thinking + answer), then passages + timing on the last yield."""
+    """Ollama streaming (thinking + answer), then passages + timing on the last yield.
+
+    ``chat_prefix`` is prepended to every chunk (e.g. user question + retrieval summary) so the
+    Chatbot bubble is never empty while waiting for the first token.
+    """
+    yield chat_prefix + "_À espera da primeira resposta do modelo (Ollama)…_\n"
     t_oll0 = time.perf_counter()
     tail_block = f"\n\n{passages_md.rstrip()}"
     last: str | None = None
     for md in _iter_assistant_markdown_stream(question, context, model_from_ui):
         if md != last:
-            yield md
+            yield chat_prefix + md
             last = md
     t_oll = time.perf_counter() - t_oll0
     timing_line = (
@@ -290,10 +342,11 @@ def _stream_ollama_live_then_passages(
         f" · Ollama: {_fmt_duration(t_oll)}"
     )
     if last is not None:
-        yield last + tail_block + timing_line
+        yield chat_prefix + last + tail_block + timing_line
     else:
         yield (
-            _format_model_sections("", "_Sem resposta do modelo._")
+            chat_prefix
+            + _format_model_sections("", "_Sem resposta do modelo._")
             + tail_block
             + timing_line
         )
@@ -313,6 +366,13 @@ def respond(
         yield "Ask a question about the indexed law passages."
         return
 
+    yield _law_chat_wrap(
+        message,
+        "## Recuperação\n\n"
+        "_A consultar o índice de leis (Chroma / BM25). Na primeira utilização o modelo de "
+        "embeddings pode demorar._\n\n---\n\n",
+    )
+
     t_ret0 = time.perf_counter()
     try:
         r = _get_retriever()
@@ -325,18 +385,24 @@ def respond(
         )
     except Exception as e:
         t_ret = time.perf_counter() - t_ret0
-        yield (
-            f"Retrieval failed: `{e}`\n\nCheck that `data/indexes/chroma_db` exists and was built per the README."
-            f"\n\n---\n**Timing:** Retrieval: {_fmt_duration(t_ret)}"
+        yield _law_chat_wrap(
+            message,
+            "## Erro na recuperação\n\n"
+            f"Não foi possível consultar o índice: `{e}`\n\n"
+            "Confirme que `data/indexes/chroma_db` existe e foi construído conforme o README.\n\n"
+            f"---\n**Timing:** Recuperação: {_fmt_duration(t_ret)}",
         )
         return
 
     t_ret = time.perf_counter() - t_ret0
 
     if not hits:
-        yield (
-            "No passages matched (try clearing tópico / ano / site filters or rebuilding the index)."
-            f"\n\n---\n**Timing:** Retrieval: {_fmt_duration(t_ret)}"
+        yield _law_chat_wrap(
+            message,
+            "## Recuperação\n\n"
+            "_Não foram encontradas passagens com os filtros actuais._ "
+            "Experimente limpar tópico / ano / site ou reconstruir o índice.\n\n"
+            f"---\n**Timing:** Recuperação: {_fmt_duration(t_ret)}",
         )
         return
 
@@ -345,8 +411,13 @@ def respond(
     if len(ctx) > 12000:
         ctx = ctx[:12000] + "\n…"
 
+    chat_prefix = (
+        _law_chat_user_block(message)
+        + f"## Recuperação\n\n**{len(hits)}** excerto(s) em {_fmt_duration(t_ret)}.\n\n---\n\n"
+    )
+
     yield from _stream_ollama_live_then_passages(
-        message, ctx, ollama_model, passages_md, t_ret
+        message, ctx, ollama_model, passages_md, t_ret, chat_prefix=chat_prefix
     )
 
 
@@ -722,7 +793,7 @@ def _triave_generate_stream(
     if not (case_text or "").strip():
         yield (
             "_Introduza o texto do caso antes de gerar._",
-            "Introduza o texto do caso antes de gerar.",
+            "[Aguarde]\nIntroduza o texto do caso antes de gerar.\n" + ("=" * 44),
             gr.update(visible=False),
             gr.update(visible=False),
             TRIAVE_WORKFLOW_IDLE_HTML,
@@ -736,7 +807,7 @@ def _triave_generate_stream(
         "<p>Erro durante a execução.</p></div>"
     )
     try:
-        for status, preview, pdf_p, md_p, workflow_html in triave_progress(
+        for status, preview, pdf_p, md_p, workflow_html, estado_panel in triave_progress(
             case_text=case_text,
             numero_processo=numero_processo or "((indicar número))",
             reclamante=reclamante or "((Reclamante))",
@@ -750,15 +821,23 @@ def _triave_generate_stream(
             if pdf_p and md_p:
                 yield (
                     preview,
-                    status,
+                    estado_panel,
                     gr.update(value=pdf_p, visible=True),
                     gr.update(value=md_p, visible=True),
                     workflow_html,
                 )
             else:
-                yield preview, status, *hide_files, workflow_html
+                yield preview, estado_panel, *hide_files, workflow_html
     except Exception as exc:
-        yield f"_Erro: `{exc}`_", f"Erro: {exc}", *hide_files, err_html
+        err_estado = (
+            f"[Erro]\n{exc}\n" + ("=" * 44) + "\nConsulte o terminal para mais detalhes."
+        )
+        yield (
+            f"_Erro: `{exc}`_",
+            err_estado,
+            *hide_files,
+            err_html,
+        )
 
 
 def _on_nav_section(choice: str):
@@ -971,7 +1050,8 @@ def main() -> None:
                 status_box = gr.Textbox(
                     label="Estado",
                     interactive=False,
-                    lines=4,
+                    lines=12,
+                    placeholder="Raciocínio e progresso do passo corrente aparecem aqui durante a geração.",
                 )
                 pdf_out = gr.File(label="Descarregar PDF", visible=False)
                 md_out = gr.File(label="Descarregar Markdown", visible=False)

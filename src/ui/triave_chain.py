@@ -9,11 +9,17 @@ Public entry points::
 
     from src.ui.triave_chain import run_triave, triave_progress
     pdf_path, md_path, status = run_triave(case_text, ...)
-    for status, md_preview, pdf_p, md_p, workflow_html in triave_progress(case_text, ...):
+    for status, md_preview, pdf_p, md_p, workflow_html, estado_detail in triave_progress(case_text, ...):
         ...
 
 All processing is local-only: LawRetriever (Chroma + BM25) for retrieval,
 Ollama (via ChatOllama) for generation, fpdf2 for PDF export.
+
+Each LLM step in ``triave_progress`` uses ``(prompt | llm).stream(...)`` so the Gradio
+Markdown preview can update while tokens arrive (throttle: ``TRIAVE_PREVIEW_STREAM_MIN_CHARS``,
+``TRIAVE_PREVIEW_STREAM_MIN_INTERVAL_SEC``; see project README). The *Estado* textbox receives a
+parallel view of the model output for the current step (capped by ``TRIAVE_ESTADO_MAX_CHARS``,
+default ``12000``).
 """
 from __future__ import annotations
 
@@ -156,6 +162,15 @@ Respeitoso, autoritário e objetivo.
 
 <<Objetivo>>
 Preencher tudo o que está dentro de "(())" e remover "(())" — não adicionar conclusão nem decisão.
+
+<<Raciocínio e estrutura da resposta>>
+Antes do texto final, siga exatamente esta estrutura em duas secções (cabeçalhos tal como indicados, numa linha cada um):
+1) Linha com o cabeçalho: ### Raciocínio
+   Nesse bloco: identifique os factos principais relevantes; indique diplomas ou artigos que considera aplicáveis (apenas com base na informação fornecida no pedido); explique sucintamente como vai substituir cada ((...)) pelo texto adequado.
+2) Linha com o cabeçalho: ### Preenchimento
+   De seguida, o texto único que cumpre o critério e o modelo abaixo, sem repetir o raciocínio, sem repetir estes cabeçalhos.
+
+O conteúdo jurídico exigido pelo critério deve aparecer apenas após a linha ### Preenchimento.
 """
 
 _C_SUMMARIO = """
@@ -228,6 +243,11 @@ e declarações.]
 
 _PREVIEW_INTRO = "## Geração sequencial\n\n"
 
+_HUMAN_COT_REMINDER = (
+    "\n\n---\nEstruture a sua resposta em duas partes, cada cabeçalho numa linha própria: "
+    "primeiro ``### Raciocínio``, depois ``### Preenchimento`` com o texto final que cumpre o critério.\n"
+)
+
 _STEP_HEADINGS: tuple[tuple[str, str], ...] = (
     ("relatorio", "### I. Relatório"),
     ("letigio", "### III. Objeto do litígio"),
@@ -239,6 +259,11 @@ _STEP_HEADINGS: tuple[tuple[str, str], ...] = (
 
 _STEP_HEADING_BY_KEY: dict[str, str] = dict(_STEP_HEADINGS)
 
+# Throttle Gradio preview updates during each TRIAVE ``ChatOllama.stream`` step.
+_TRIAVE_PREVIEW_MIN_CHARS = max(1, int(os.environ.get("TRIAVE_PREVIEW_STREAM_MIN_CHARS", "160")))
+_TRIAVE_PREVIEW_MIN_INTERVAL = float(os.environ.get("TRIAVE_PREVIEW_STREAM_MIN_INTERVAL_SEC", "0.04"))
+_TRIAVE_ESTADO_MAX_CHARS = max(4000, int(os.environ.get("TRIAVE_ESTADO_MAX_CHARS", "12000")))
+
 
 # ---------------------------------------------------------------------------
 # pipeline helpers
@@ -248,8 +273,6 @@ def _ensure_langchain_and_fpdf() -> None:
     for pkg, spec in [
         ("langchain_community", "langchain-community>=0.3"),
         ("langchain_core",      "langchain-core>=0.3"),
-        ("langchain_classic",   "langchain-classic>=0.0.1"),
-        ("langchain",           "langchain>=0.3"),
     ]:
         _ensure_pkg(pkg, spec)
     _ensure_pkg("fpdf", "fpdf2")
@@ -265,6 +288,166 @@ def _coerce_llm_text(val: Any) -> str:
         if content is not None:
             return str(content)
     return str(val)
+
+
+def _stream_chunk_content(chunk: Any) -> str:
+    """Extract text from a streamed chat chunk (e.g. ``AIMessageChunk``)."""
+    if chunk is None:
+        return ""
+    c = getattr(chunk, "content", None)
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        parts: list[str] = []
+        for block in c:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type") == "text":
+                parts.append(str(block.get("text") or ""))
+        return "".join(parts)
+    if c is not None:
+        return str(c)
+    return ""
+
+
+def _merge_stream_piece(acc: str, piece: str) -> str:
+    """Append a delta or replace with cumulative text when the backend sends full prefix each time."""
+    if not piece:
+        return acc
+    if acc and piece.startswith(acc):
+        return piece
+    return acc + piece
+
+
+_RE_HEAD_RAC = re.compile(r"^\s*#{1,3}\s*Racioc[ií]nio\s*$", re.MULTILINE | re.IGNORECASE)
+_RE_HEAD_PRE = re.compile(r"^\s*#{1,3}\s*Preenchimento\s*$", re.MULTILINE | re.IGNORECASE)
+_RE_LEGALISH_LINE = re.compile(
+    r"^(\*\*|\d+\.\d|\(\(|#{1,3}\s|I\.|II\.|III\.|IV\.|V\.|VI\.|VII\.)",
+    re.IGNORECASE,
+)
+
+
+def _strip_orphan_raciocinio_block(text: str) -> str:
+    """When there is no ``### Preenchimento`` line but output starts with ``### Raciocínio``,
+    drop that heading and following lines until a line that looks like legal drafting (or cap).
+    If nothing legal-looking remains, keep text after the heading line only (never return empty
+    when the model produced non-empty output).
+    """
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").strip().split("\n")
+    if not lines:
+        return ""
+    if not _RE_HEAD_RAC.match((lines[0] or "").strip()):
+        return text.strip()
+    i = 1
+    n_skipped = 0
+    while i < len(lines) and n_skipped < 64:
+        s = (lines[i] or "").strip()
+        if not s:
+            i += 1
+            continue
+        if _RE_LEGALISH_LINE.match(s):
+            break
+        i += 1
+        n_skipped += 1
+    remainder = "\n".join(lines[i:]).strip()
+    if remainder:
+        return remainder
+    return "\n".join(lines[1:]).strip()
+
+
+def _split_cot_and_fill(raw: str) -> tuple[str, str]:
+    """Split model output into (raciocínio, preenchimento).
+
+    Expects optional ``### Raciocínio`` then ``### Preenchimento`` (``#``/``##`` allowed).
+    If there is no ``### Preenchimento`` line: returns ``("", text)`` after normalising; if the
+    output begins with ``### Raciocínio``, applies :func:`_strip_orphan_raciocinio_block` so CoT
+    headings and meta lines do not leak into exported sections. Otherwise the full text is kept
+    as preenchimento (fallback for models that ignore headings entirely).
+    """
+    if raw is None:
+        return "", ""
+    text = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return "", ""
+    pre_m = _RE_HEAD_PRE.search(text)
+    if not pre_m:
+        lines0 = (text.split("\n", 1)[0] or "").strip()
+        if lines0 and _RE_HEAD_RAC.match(lines0):
+            return "", _strip_orphan_raciocinio_block(text)
+        return "", text
+    fill = text[pre_m.end() :].lstrip("\n").strip()
+    rac_m = _RE_HEAD_RAC.search(text)
+    if rac_m is not None and rac_m.start() < pre_m.start():
+        reasoning = text[rac_m.end() : pre_m.start()].strip()
+    else:
+        reasoning = text[: pre_m.start()].strip()
+    return reasoning, fill
+
+
+def _preview_step_markdown(cot: str, preenchimento: str) -> str:
+    """Markdown/HTML for sequential preview: collapsible raciocínio + body."""
+    cot = (cot or "").strip()
+    body = (preenchimento or "").strip()
+    parts: list[str] = []
+    if cot:
+        esc = html.escape(cot, quote=True)
+        parts.append(
+            '<details open>\n<summary>Raciocínio (passo)</summary>\n\n'
+            f"<pre>{esc}</pre>\n\n</details>\n\n"
+        )
+    parts.append(body if body else "_(em branco)_")
+    return "".join(parts)
+
+
+def _estado_streaming_body(raw: str) -> str:
+    """Plain-text body for the *Estado* box while tokens arrive (raciocínio + optional partial fill)."""
+    if not (raw or "").strip():
+        return "A aguardar tokens do modelo…"
+    t = raw.replace("\r\n", "\n").replace("\r", "\n")
+    pre_m = _RE_HEAD_PRE.search(t)
+    if pre_m:
+        head = t[: pre_m.end()].strip()
+        tail = t[pre_m.end() :].lstrip("\n").strip()
+        if not tail:
+            return head
+        if len(tail) > 7000:
+            tail = tail[:7000] + "\n…(truncado)"
+        return f"{head}\n\n--- Preenchimento (parcial) ---\n{tail}"
+    return t.strip()
+
+
+def _format_triave_estado_loading(headline: str, raw_stream: str) -> str:
+    body = _estado_streaming_body(raw_stream)
+    cap = _TRIAVE_ESTADO_MAX_CHARS
+    if len(body) > cap:
+        body = body[:cap] + "\n…(truncado no painel Estado)"
+    return f"[A carregar]\n{headline}\n{'=' * 44}\n{body}"
+
+
+def _format_triave_estado_retrieval(
+    n_hits: int,
+    retrieval_mode: str,
+    ctx_len: int,
+    conteudo_chars: int,
+) -> str:
+    return (
+        f"[A carregar] Recuperação local\n{'=' * 44}\n"
+        f"A consultar o índice com base no caso ({conteudo_chars} caracteres no texto do caso).\n"
+        f"Excertos recuperados: {n_hits} · modo: {retrieval_mode}\n"
+        f"Tamanho do contexto agregado passado ao modelo: {ctx_len} caracteres."
+    )
+
+
+def _format_triave_estado_step_done(label: str, rac: str, fill: str) -> str:
+    rac_s = (rac or "").strip() or "(Sem bloco explícito de raciocínio após o parse.)"
+    fill_s = (fill or "").strip() or "(Preenchimento vazio.)"
+    if len(fill_s) > 9000:
+        fill_s = fill_s[:9000] + "\n…(truncado)"
+    body = f"### Raciocínio\n{rac_s}\n\n### Preenchimento\n{fill_s}"
+    cap = _TRIAVE_ESTADO_MAX_CHARS
+    if len(body) > cap:
+        body = body[:cap] + "\n…(truncado no painel Estado)"
+    return f"[Passo concluído]\n{label}\n{'=' * 44}\n{body}"
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -477,11 +660,12 @@ def triave_progress(
     manual_sanador: str = "",
     manual_motivacao: str = "",
     ollama_model: str = "gemma3:1b",
-) -> Iterator[tuple[str, str, str | None, str | None, str]]:
-    """Yield ``(status, markdown_preview, pdf_path, md_path, workflow_html)``.
+) -> Iterator[tuple[str, str, str | None, str | None, str, str]]:
+    """Yield ``(status, markdown_preview, pdf_path, md_path, workflow_html, estado_panel)``.
 
     ``pdf_path`` and ``md_path`` are ``None`` until the final yield (after export).
     ``workflow_html`` updates after each timed step (retrieval, each LLM call, export).
+    ``estado_panel`` is plain text for the Gradio *Estado* box (loading line + streamed thought).
     """
     idle_html = TRIAVE_WORKFLOW_IDLE_HTML
     if not (case_text or "").strip():
@@ -491,6 +675,7 @@ def triave_progress(
             None,
             None,
             idle_html,
+            "[Aguarde]\nIntroduza o texto do caso antes de gerar.\n" + ("=" * 44),
         )
         return
 
@@ -498,7 +683,6 @@ def triave_progress(
 
     from langchain_community.chat_models import ChatOllama  # type: ignore[import]
     from langchain_core.prompts import ChatPromptTemplate  # type: ignore[import]
-    from langchain_classic.chains import LLMChain  # type: ignore[import]
 
     from src.retrieval.law_retrieval import LawRetriever, hits_to_context
 
@@ -526,45 +710,42 @@ def triave_progress(
         model=ollama_model,
         temperature=0.2,
         base_url=ollama_base,
+        streaming=True,
     )
 
-    def make_chain(criterion: str, human_tpl: str, output_key: str) -> Any:
+    def make_runnable(criterion: str, human_tpl: str) -> Any:
         prompt = ChatPromptTemplate.from_messages([
             ("system", _INSTRUCTION + "\n" + criterion),
-            ("human", human_tpl),
+            ("human", human_tpl + _HUMAN_COT_REMINDER),
         ])
-        return LLMChain(llm=llm, prompt=prompt, output_key=output_key)
+        return prompt | llm
 
-    chain_relatorio = make_chain(_C_RELATORIO, "{conteudo}", "relatorio")
-    chain_letigio = make_chain(_C_LETIGIO, "{conteudo}", "letigio")
-    chain_fundamentacao = make_chain(
+    runnable_relatorio = make_runnable(_C_RELATORIO, "{conteudo}")
+    runnable_letigio = make_runnable(_C_LETIGIO, "{conteudo}")
+    runnable_fundamentacao = make_runnable(
         _C_FUNDAMENTACAO,
         "{conteudo}\n\n# Informação fornecida:\n{result_txt}",
-        "fundamentacao",
     )
-    chain_fundamentacao_direito = make_chain(
+    runnable_fundamentacao_direito = make_runnable(
         _C_FUNDAMENTACAO_DIREITO,
         "{conteudo}\n{fundamentacao}\n\n# Informação fornecida:\n{result_txt}",
-        "fundamentacao_direito",
     )
-    chain_decisao = make_chain(
+    runnable_decisao = make_runnable(
         _C_DECISAO,
         "{fundamentacao}\n{fundamentacao_direito}",
-        "decisao",
     )
-    chain_summario = make_chain(
+    runnable_summario = make_runnable(
         _C_SUMMARIO,
         "{fundamentacao}\n{fundamentacao_direito}\n{decisao}",
-        "summario",
     )
 
     chains_in_order: list[tuple[Any, str, str]] = [
-        (chain_relatorio, "relatorio", "I. Relatório"),
-        (chain_letigio, "letigio", "III. Objeto do litígio"),
-        (chain_fundamentacao, "fundamentacao", "IV. Fundamentação (facto)"),
-        (chain_fundamentacao_direito, "fundamentacao_direito", "VI. Fundamentação de direito"),
-        (chain_decisao, "decisao", "VII. Decisão"),
-        (chain_summario, "summario", "Sumário"),
+        (runnable_relatorio, "relatorio", "I. Relatório"),
+        (runnable_letigio, "letigio", "III. Objeto do litígio"),
+        (runnable_fundamentacao, "fundamentacao", "IV. Fundamentação (facto)"),
+        (runnable_fundamentacao_direito, "fundamentacao_direito", "VI. Fundamentação de direito"),
+        (runnable_decisao, "decisao", "VII. Decisão"),
+        (runnable_summario, "summario", "Sumário"),
     ]
 
     preview_sections: list[tuple[str, str]] = [
@@ -580,32 +761,83 @@ def triave_progress(
         None,
         None,
         _render_workflow_html(completed, None, show_total=False),
+        _format_triave_estado_retrieval(
+            len(hits), retrieval_mode, len(retrieval_context), len(conteudo)
+        ),
     )
 
     state: dict[str, Any] = {"conteudo": conteudo, "result_txt": retrieval_context}
-    for ch, out_key, label in chains_in_order:
+    for runnable, out_key, label in chains_in_order:
         yield (
             f"A gerar: {label}…",
             _join_preview_sections(preview_sections),
             None,
             None,
             _render_workflow_html(completed, f"LLM: {label}", show_total=False),
+            _format_triave_estado_loading(f"A gerar: {label}…", ""),
         )
         t_llm0 = time.perf_counter()
-        state.update(ch.invoke(state))
+        heading = _STEP_HEADING_BY_KEY.get(out_key, f"### {label}")
+        preview_sections.append((heading, ""))
+
+        acc = ""
+        chars_since_emit = 0
+        last_emit = time.perf_counter()
+        for chunk in runnable.stream(state):
+            delta = _stream_chunk_content(chunk)
+            if not delta:
+                continue
+            prev_len = len(acc)
+            acc = _merge_stream_piece(acc, delta)
+            grown = len(acc) - prev_len
+            if grown <= 0:
+                continue
+            chars_since_emit += grown
+            now = time.perf_counter()
+            interval_ok = (now - last_emit) >= _TRIAVE_PREVIEW_MIN_INTERVAL
+            char_ok = chars_since_emit >= _TRIAVE_PREVIEW_MIN_CHARS
+            if char_ok or interval_ok:
+                preview_sections[-1] = (heading, acc)
+                yield (
+                    f"A gerar: {label}… ({len(acc)} caracteres)",
+                    _join_preview_sections(preview_sections),
+                    None,
+                    None,
+                    _render_workflow_html(completed, f"LLM: {label}", show_total=False),
+                    _format_triave_estado_loading(
+                        f"A gerar: {label}… ({len(acc)} caracteres)", acc
+                    ),
+                )
+                chars_since_emit = 0
+                last_emit = now
+
+        if chars_since_emit > 0 and acc.strip():
+            preview_sections[-1] = (heading, acc)
+            yield (
+                f"A gerar: {label}… ({len(acc)} caracteres)",
+                _join_preview_sections(preview_sections),
+                None,
+                None,
+                _render_workflow_html(completed, f"LLM: {label}", show_total=False),
+                _format_triave_estado_loading(
+                    f"A gerar: {label}… ({len(acc)} caracteres)", acc
+                ),
+            )
+
+        reasoning, fill = _split_cot_and_fill(acc)
+        state["_cot_" + out_key] = reasoning
+        state[out_key] = fill
         t_llm = time.perf_counter() - t_llm0
         completed.append((f"LLM: {label}", t_llm))
 
-        raw = state[out_key]
-        text = _coerce_llm_text(raw)
-        heading = _STEP_HEADING_BY_KEY.get(out_key, f"### {label}")
-        preview_sections.append((heading, text))
+        preview_sections[-1] = (heading, _preview_step_markdown(reasoning, fill))
         yield (
             f"Concluído: {label}.",
             _join_preview_sections(preview_sections),
             None,
             None,
             _render_workflow_html(completed, None, show_total=False),
+            _format_triave_estado_step_done(label, reasoning, fill),
         )
 
     sanador_block = manual_sanador.strip() or _DEFAULT_MANUAL_SANADOR
@@ -634,6 +866,9 @@ def triave_progress(
         None,
         None,
         _render_workflow_html(completed, "Exportação (Markdown + PDF)", show_total=False),
+        "[A carregar] Exportação\n"
+        + ("=" * 44)
+        + "\nA gerar ficheiros Markdown e PDF a partir do rascunho completo…",
     )
 
     t_ex0 = time.perf_counter()
@@ -667,6 +902,7 @@ def triave_progress(
         pdf_path,
         md_path,
         _render_workflow_html(completed, None, show_total=True),
+        status + "\n\n" + ("=" * 44) + "\nGeração concluída. Pode descarregar o PDF e o Markdown acima.",
     )
 
 
@@ -689,7 +925,7 @@ def run_triave(
     pdf_path = ""
     md_path = ""
     status = ""
-    for status, _preview, pdf_p, md_p, _workflow_html in triave_progress(
+    for status, _preview, pdf_p, md_p, _workflow_html, _estado in triave_progress(
         case_text,
         numero_processo=numero_processo,
         reclamante=reclamante,
